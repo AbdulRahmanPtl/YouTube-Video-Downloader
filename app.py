@@ -1,5 +1,6 @@
 """VidDrop - minimal YouTube downloader (Flask + yt-dlp + ffmpeg)."""
 import copy
+import json
 import os
 import re
 import shutil
@@ -166,6 +167,64 @@ def _no_cache_api(resp):
     if request.path.startswith("/api/") and not request.path.startswith("/api/file/"):
         resp.headers["Cache-Control"] = "no-store"
     return resp
+
+
+# ---------- transcript ----------
+def caption_tracks(info: dict) -> dict:
+    """Return {key: track} for uploaded captions plus the original auto captions.
+
+    Machine-translated tracks are left out: there are 100+ and YouTube often rate-limits them.
+    """
+    tracks = {}
+
+    def add(key, lang, formats, auto):
+        f = next((f for f in formats or [] if f.get("ext") == "json3" and f.get("url")), None)
+        if f:
+            label = f.get("name") or lang
+            tracks[key] = {"url": f["url"], "lang": lang, "label": label + (" (auto)" if auto else "")}
+
+    for lang, formats in (info.get("subtitles") or {}).items():
+        if lang != "live_chat":
+            add(lang, lang, formats, False)
+
+    auto = info.get("automatic_captions") or {}
+    orig = [k for k in auto if k.endswith("-orig")]
+    if not orig and info.get("language") in auto:
+        orig = [info["language"]]
+    for k in orig:
+        lang = k[:-5] if k.endswith("-orig") else k
+        add("auto:" + lang, lang, auto[k], True)
+    return tracks
+
+
+def default_track(tracks: dict, language) -> str:
+    """Uploaded captions in the video's language, then auto captions, then English, then anything."""
+    base = (language or "").split("-")[0]
+    keys = list(tracks)
+    manual = [k for k in keys if not k.startswith("auto:")]
+    for pool, want in ((manual, base), (keys, base), (manual, "en")):
+        hit = next((k for k in pool if want and tracks[k]["lang"].split("-")[0] == want), None)
+        if hit:
+            return hit
+    return keys[0]
+
+
+def parse_json3(data: dict) -> list:
+    out = []
+    for ev in data.get("events") or []:
+        text = " ".join("".join(s.get("utf8", "") for s in ev.get("segs") or []).split())
+        if text:
+            start = (ev.get("tStartMs") or 0) / 1000
+            out.append({"start": start, "end": start + (ev.get("dDurationMs") or 0) / 1000, "text": text})
+    for cur, nxt in zip(out, out[1:]):  # auto captions overlap; trim so SRT stays clean
+        if cur["start"] < nxt["start"] < cur["end"]:
+            cur["end"] = nxt["start"]
+    return out
+
+
+def read_captions(url: str) -> list:
+    with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "socket_timeout": 20}) as ydl:
+        return parse_json3(json.loads(ydl.urlopen(url).read().decode("utf-8")))
 
 
 # ---------- job plumbing ----------
@@ -356,6 +415,36 @@ def info():
         duration=d.get("duration"),
         thumbnail=pick_thumb(d),
         heights=heights,
+    )
+
+
+@app.post("/api/transcript")
+def transcript():
+    body = request.get_json(silent=True) or {}
+    vid, err = check_link(str(body.get("url", "")).strip())
+    if err:
+        return jsonify(error=err), 400
+    try:
+        d = get_info(vid)
+    except yt_dlp.utils.DownloadError as e:
+        return jsonify(error=clean_error(e)), 422
+    tracks = caption_tracks(d)
+    if not tracks:
+        return jsonify(error="This video has no captions, so there is no transcript."), 404
+    key = str(body.get("lang") or "")
+    if key not in tracks:
+        key = default_track(tracks, d.get("language"))
+    try:
+        segments = read_captions(tracks[key]["url"])
+    except Exception:
+        app.logger.exception("caption fetch failed")
+        return jsonify(error="YouTube didn't return the captions. Try again in a few minutes."), 502
+    if not segments:
+        return jsonify(error="That caption track is empty. Try another language."), 404
+    return jsonify(
+        lang=key,
+        languages=[{"key": k, "label": t["label"]} for k, t in tracks.items()],
+        segments=segments,
     )
 
 

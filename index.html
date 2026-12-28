@@ -155,6 +155,14 @@
   .actions{margin-top:26px;display:flex;align-items:center;gap:16px}
   .actions .btn{min-width:220px}
 
+  /* ---------- transcript ---------- */
+  .tx{margin-top:24px;padding-top:24px;border-top:1px solid var(--line)}
+  .tx-bar{display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px}
+  .tx-bar select{width:auto;max-width:100%}
+  .tx-bar label{display:inline-flex;align-items:center;gap:7px;font-size:14.5px;margin-right:auto}
+  .tx-text{margin-top:14px;max-height:360px;overflow:auto;padding:16px 18px;border:1px solid var(--line);border-radius:12px;
+    background:var(--surface-2);color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere}
+
   /* ---------- download status ---------- */
   .prog{display:none;margin-top:22px;padding:16px 18px;border:1px solid var(--line);border-radius:12px;background:var(--surface-2)}
   .prog.show{display:block}
@@ -332,6 +340,7 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0l-5-5m5 5l5-5M5 21h14"/></svg>
           Download
         </button>
+        <button id="txBtn" class="btn ghost" type="button">Get transcript</button>
       </div>
 
       <div id="prog" class="prog" data-state="starting" data-indet="1">
@@ -351,6 +360,17 @@
           <button id="cancel" class="link-btn" type="button">Cancel</button>
           <a id="again" class="link-btn" href="#" hidden>Download again</a>
         </div>
+      </div>
+
+      <div id="tx" class="tx" hidden>
+        <div class="tx-bar">
+          <select id="txLang" aria-label="Transcript language"></select>
+          <label><input id="txTimes" type="checkbox"> Timestamps</label>
+          <button id="txCopy" class="link-btn" type="button">Copy</button>
+          <button id="txTxt" class="link-btn" type="button">Download TXT</button>
+          <button id="txSrt" class="link-btn" type="button">Download SRT</button>
+        </div>
+        <div id="txText" class="tx-text" tabindex="0"></div>
       </div>
     </div>
   </div>
@@ -494,7 +514,7 @@ function msg(t, type) {
   m.textContent = t || "";
   m.className = t ? "show" + (type ? " " + type : "") : "";
 }
-function busy(on) { $("go").disabled = $("dl").disabled = on; }
+function busy(on) { $("go").disabled = $("dl").disabled = $("txBtn").disabled = on; }
 function fmtTime(s) {
   if (!s) return "";
   const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60;
@@ -622,6 +642,65 @@ async function track(id) {
   }
 }
 
+/* ---------- transcript ---------- */
+let segments = [], txRun = 0;
+
+function resetTranscript() { txRun++; segments = []; $("tx").hidden = true; }
+function stamp(s) {
+  const t = Math.floor(s), h = Math.floor(t / 3600), m = Math.floor(t % 3600 / 60);
+  return (h ? h + ":" + String(m).padStart(2, "0") : m) + ":" + String(t % 60).padStart(2, "0");
+}
+function srtTime(s) {
+  return new Date(Math.round(s * 1000)).toISOString().slice(11, 23).replace(".", ",");
+}
+function plainText() {
+  return $("txTimes").checked
+    ? segments.map(s => "[" + stamp(s.start) + "] " + s.text).join("\n")
+    : segments.map(s => s.text).join(" ");
+}
+function save(text, ext) {
+  const a = document.createElement("a");
+  const name = $("title").textContent.replace(/[\\/:*?"<>|]/g, "").trim().slice(0, 120) || "transcript";
+  a.href = URL.createObjectURL(new Blob([text], {type: "text/plain;charset=utf-8"}));
+  a.download = name + "." + ext;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+async function getTranscript(lang) {
+  const run = ++txRun;
+  msg("Fetching transcript…");
+  busy(true);
+  $("txLang").disabled = true;
+  try {
+    const d = await api("/api/transcript", {url: $("url").value.trim(), lang});
+    if (run === txRun) {
+      segments = d.segments;
+      $("txLang").replaceChildren(...d.languages.map(l => new Option(l.label, l.key, false, l.key === d.lang)));
+      $("txText").textContent = plainText();
+      $("tx").hidden = false;
+      msg("");
+    }
+  } catch (e) {
+    if (run === txRun) { segments = []; $("txText").textContent = ""; msg(e.message, "err"); }
+  }
+  $("txLang").disabled = false;
+  if (!jobId) busy(false);
+}
+$("txBtn").onclick = () => getTranscript();
+$("txLang").onchange = e => getTranscript(e.target.value);
+$("txTimes").onchange = () => { $("txText").textContent = plainText(); };
+$("txCopy").onclick = async () => {
+  try { await navigator.clipboard.writeText(plainText()); msg("Transcript copied.", "ok"); }
+  catch (_) { msg("Copy was blocked. Select the text and copy it manually.", "err"); }
+};
+$("txTxt").onclick = () => { if (segments.length) save(plainText(), "txt"); };
+$("txSrt").onclick = () => {
+  if (segments.length) save(segments.map((s, i) =>
+    (i + 1) + "\n" + srtTime(s.start) + " --> " + srtTime(s.end) + "\n" + s.text + "\n").join("\n"), "srt");
+};
+
 /* ---------- actions ---------- */
 async function fetchInfo() {
   const url = $("url").value.trim();
@@ -629,6 +708,7 @@ async function fetchInfo() {
   msg("Fetching video details…");
   $("result").style.display = "none";
   hideProg();
+  resetTranscript();
   busy(true);
   try {
     const d = await api("/api/info", {url});
