@@ -1,0 +1,322 @@
+diff --git a/app.py b/app.py
+index 73a2233..732ee06 100644
+--- a/app.py
++++ b/app.py
+@@ -1,5 +1,7 @@
+ """VidDrop - minimal YouTube downloader (Flask + yt-dlp + ffmpeg)."""
+ import copy
++import functools
++import json
+ import os
+ import re
+ import shutil
+@@ -15,6 +17,7 @@ import webbrowser
+ from urllib.parse import parse_qs, urlparse
+ 
+ import yt_dlp
++from deep_translator import GoogleTranslator
+ from flask import Flask, jsonify, request, send_file
+ from yt_dlp.postprocessor import PostProcessor
+ 
+@@ -168,6 +171,94 @@ def _no_cache_api(resp):
+     return resp
+ 
+ 
++# ---------- transcript ----------
++def caption_tracks(info: dict) -> dict:
++    """Return {key: track} for uploaded captions plus the original auto captions.
++
++    Machine-translated tracks are left out: there are 100+ and YouTube often rate-limits them.
++    """
++    tracks = {}
++
++    def add(key, lang, formats, auto):
++        f = next((f for f in formats or [] if f.get("ext") == "json3" and f.get("url")), None)
++        if f:
++            label = f.get("name") or lang
++            tracks[key] = {"url": f["url"], "lang": lang, "label": label + (" (auto)" if auto else "")}
++
++    for lang, formats in (info.get("subtitles") or {}).items():
++        if lang != "live_chat":
++            add(lang, lang, formats, False)
++
++    auto = info.get("automatic_captions") or {}
++    orig = [k for k in auto if k.endswith("-orig")]
++    if not orig and info.get("language") in auto:
++        orig = [info["language"]]
++    for k in orig:
++        lang = k[:-5] if k.endswith("-orig") else k
++        add("auto:" + lang, lang, auto[k], True)
++    return tracks
++
++
++def default_track(tracks: dict, language) -> str:
++    """Uploaded captions in the video's language, then auto captions, then English, then anything."""
++    base = (language or "").split("-")[0]
++    keys = list(tracks)
++    manual = [k for k in keys if not k.startswith("auto:")]
++    for pool, want in ((manual, base), (keys, base), (manual, "en")):
++        hit = next((k for k in pool if want and tracks[k]["lang"].split("-")[0] == want), None)
++        if hit:
++            return hit
++    return keys[0]
++
++
++def parse_json3(data: dict) -> list:
++    out = []
++    for ev in data.get("events") or []:
++        text = " ".join("".join(s.get("utf8", "") for s in ev.get("segs") or []).split())
++        if text:
++            start = (ev.get("tStartMs") or 0) / 1000
++            out.append({"start": start, "end": start + (ev.get("dDurationMs") or 0) / 1000, "text": text})
++    for cur, nxt in zip(out, out[1:]):  # auto captions overlap; trim so SRT stays clean
++        if cur["start"] < nxt["start"] < cur["end"]:
++            cur["end"] = nxt["start"]
++    return out
++
++
++@functools.lru_cache(maxsize=32)  # translating reuses the captions already fetched
++def read_captions(url: str) -> list:
++    with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "socket_timeout": 20}) as ydl:
++        return parse_json3(json.loads(ydl.urlopen(url).read().decode("utf-8")))
++
++
++TARGETS = {"en", "hi", "kn", "ta", "te", "ml", "mr", "bn", "ur", "es", "fr", "de", "pt", "ru", "ar", "ja", "ko", "zh-CN"}
++CHUNK = 4500  # the translator accepts under 5000 characters per request
++
++
++def _translate_lines(tr, lines: list) -> list:
++    out = (tr.translate("\n".join(lines)) or "").split("\n")
++    if len(out) == len(lines):
++        return out
++    if len(lines) == 1:
++        return [" ".join(out)]
++    mid = len(lines) // 2  # lines got merged: split so timestamps stay aligned
++    return _translate_lines(tr, lines[:mid]) + _translate_lines(tr, lines[mid:])
++
++
++def translate_segments(segments: list, target: str) -> list:
++    tr = GoogleTranslator(source="auto", target=target)
++    out, batch, size = [], [], 0
++    for seg in segments:
++        line = seg["text"][:CHUNK]
++        if batch and size + len(line) + 1 > CHUNK:
++            out += _translate_lines(tr, batch)
++            batch, size = [], 0
++        batch.append(line)
++        size += len(line) + 1
++    if batch:
++        out += _translate_lines(tr, batch)
++    return [{**seg, "text": text.strip()} for seg, text in zip(segments, out)]
++
++
+ # ---------- job plumbing ----------
+ def new_job(tmp: str) -> dict:
+     job = {
+@@ -359,6 +450,45 @@ def info():
+     )
+ 
+ 
++@app.post("/api/transcript")
++def transcript():
++    body = request.get_json(silent=True) or {}
++    vid, err = check_link(str(body.get("url", "")).strip())
++    if err:
++        return jsonify(error=err), 400
++    try:
++        d = get_info(vid)
++    except yt_dlp.utils.DownloadError as e:
++        return jsonify(error=clean_error(e)), 422
++    tracks = caption_tracks(d)
++    if not tracks:
++        return jsonify(error="This video has no captions, so there is no transcript."), 404
++    key = str(body.get("lang") or "")
++    if key not in tracks:
++        key = default_track(tracks, d.get("language"))
++    try:
++        segments = read_captions(tracks[key]["url"])
++    except Exception:
++        app.logger.exception("caption fetch failed")
++        return jsonify(error="YouTube didn't return the captions. Try again in a few minutes."), 502
++    if not segments:
++        return jsonify(error="That caption track is empty. Try another language."), 404
++    target = str(body.get("to") or "")
++    if target:
++        if target not in TARGETS:
++            return jsonify(error="That translation language isn't supported."), 400
++        try:
++            segments = translate_segments(segments, target)
++        except Exception:
++            app.logger.exception("translation failed")
++            return jsonify(error="Translation failed. Try again in a moment."), 502
++    return jsonify(
++        lang=key,
++        languages=[{"key": k, "label": t["label"]} for k, t in tracks.items()],
++        segments=segments,
++    )
++
++
+ @app.post("/api/prepare")
+ def prepare():
+     """Validate, then start the download in the background and return a job id."""
+diff --git a/index.html b/index.html
+index 1687649..312516d 100644
+--- a/index.html
++++ b/index.html
+@@ -155,6 +155,14 @@
+   .actions{margin-top:26px;display:flex;align-items:center;gap:16px}
+   .actions .btn{min-width:220px}
+ 
++  /* ---------- transcript ---------- */
++  .tx{margin-top:24px;padding-top:24px;border-top:1px solid var(--line)}
++  .tx-bar{display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px}
++  .tx-bar select{width:auto;max-width:100%}
++  .tx-bar label{display:inline-flex;align-items:center;gap:7px;font-size:14.5px;margin-right:auto}
++  .tx-text{margin-top:14px;max-height:360px;overflow:auto;padding:16px 18px;border:1px solid var(--line);border-radius:12px;
++    background:var(--surface-2);color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere}
++
+   /* ---------- download status ---------- */
+   .prog{display:none;margin-top:22px;padding:16px 18px;border:1px solid var(--line);border-radius:12px;background:var(--surface-2)}
+   .prog.show{display:block}
+@@ -332,6 +340,7 @@
+           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0l-5-5m5 5l5-5M5 21h14"/></svg>
+           Download
+         </button>
++        <button id="txBtn" class="btn ghost" type="button">Get transcript</button>
+       </div>
+ 
+       <div id="prog" class="prog" data-state="starting" data-indet="1">
+@@ -352,6 +361,38 @@
+           <a id="again" class="link-btn" href="#" hidden>Download again</a>
+         </div>
+       </div>
++
++      <div id="tx" class="tx" hidden>
++        <div class="tx-bar">
++          <select id="txLang" aria-label="Transcript language"></select>
++          <select id="txTo" aria-label="Translate transcript to">
++            <option value="">Original language</option>
++            <option value="en">Translate to English</option>
++            <option value="hi">Translate to Hindi</option>
++            <option value="kn">Translate to Kannada</option>
++            <option value="ta">Translate to Tamil</option>
++            <option value="te">Translate to Telugu</option>
++            <option value="ml">Translate to Malayalam</option>
++            <option value="mr">Translate to Marathi</option>
++            <option value="bn">Translate to Bengali</option>
++            <option value="ur">Translate to Urdu</option>
++            <option value="es">Translate to Spanish</option>
++            <option value="fr">Translate to French</option>
++            <option value="de">Translate to German</option>
++            <option value="pt">Translate to Portuguese</option>
++            <option value="ru">Translate to Russian</option>
++            <option value="ar">Translate to Arabic</option>
++            <option value="ja">Translate to Japanese</option>
++            <option value="ko">Translate to Korean</option>
++            <option value="zh-CN">Translate to Chinese (Simplified)</option>
++          </select>
++          <label><input id="txTimes" type="checkbox"> Timestamps</label>
++          <button id="txCopy" class="link-btn" type="button">Copy</button>
++          <button id="txTxt" class="link-btn" type="button">Download TXT</button>
++          <button id="txSrt" class="link-btn" type="button">Download SRT</button>
++        </div>
++        <div id="txText" class="tx-text" tabindex="0"></div>
++      </div>
+     </div>
+   </div>
+ </main>
+@@ -494,7 +535,7 @@ function msg(t, type) {
+   m.textContent = t || "";
+   m.className = t ? "show" + (type ? " " + type : "") : "";
+ }
+-function busy(on) { $("go").disabled = $("dl").disabled = on; }
++function busy(on) { $("go").disabled = $("dl").disabled = $("txBtn").disabled = on; }
+ function fmtTime(s) {
+   if (!s) return "";
+   const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60;
+@@ -622,6 +663,67 @@ async function track(id) {
+   }
+ }
+ 
++/* ---------- transcript ---------- */
++let segments = [], txRun = 0;
++
++function resetTranscript() { txRun++; segments = []; $("tx").hidden = true; $("txTo").value = ""; }
++function stamp(s) {
++  const t = Math.floor(s), h = Math.floor(t / 3600), m = Math.floor(t % 3600 / 60);
++  return (h ? h + ":" + String(m).padStart(2, "0") : m) + ":" + String(t % 60).padStart(2, "0");
++}
++function srtTime(s) {
++  return new Date(Math.round(s * 1000)).toISOString().slice(11, 23).replace(".", ",");
++}
++function plainText() {
++  return $("txTimes").checked
++    ? segments.map(s => "[" + stamp(s.start) + "] " + s.text).join("\n")
++    : segments.map(s => s.text).join(" ");
++}
++function save(text, ext) {
++  const a = document.createElement("a");
++  const name = $("title").textContent.replace(/[\\/:*?"<>|]/g, "").trim().slice(0, 120) || "transcript";
++  a.href = URL.createObjectURL(new Blob([text], {type: "text/plain;charset=utf-8"}));
++  a.download = name + "." + ext;
++  document.body.appendChild(a);
++  a.click();
++  a.remove();
++  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
++}
++async function getTranscript(lang) {
++  const run = ++txRun;
++  const to = $("txTo").value;
++  msg(to ? "Translating… long videos take a while." : "Fetching transcript…");
++  busy(true);
++  $("txLang").disabled = $("txTo").disabled = true;
++  try {
++    const d = await api("/api/transcript", {url: $("url").value.trim(), lang, to});
++    if (run === txRun) {
++      segments = d.segments;
++      $("txLang").replaceChildren(...d.languages.map(l => new Option(l.label, l.key, false, l.key === d.lang)));
++      $("txText").textContent = plainText();
++      $("tx").hidden = false;
++      msg("");
++    }
++  } catch (e) {
++    if (run === txRun) { segments = []; $("txText").textContent = ""; msg(e.message, "err"); }
++  }
++  $("txLang").disabled = $("txTo").disabled = false;
++  if (!jobId) busy(false);
++}
++$("txBtn").onclick = () => getTranscript();
++$("txLang").onchange = e => getTranscript(e.target.value);
++$("txTo").onchange = () => getTranscript($("txLang").value);
++$("txTimes").onchange = () => { $("txText").textContent = plainText(); };
++$("txCopy").onclick = async () => {
++  try { await navigator.clipboard.writeText(plainText()); msg("Transcript copied.", "ok"); }
++  catch (_) { msg("Copy was blocked. Select the text and copy it manually.", "err"); }
++};
++$("txTxt").onclick = () => { if (segments.length) save(plainText(), "txt"); };
++$("txSrt").onclick = () => {
++  if (segments.length) save(segments.map((s, i) =>
++    (i + 1) + "\n" + srtTime(s.start) + " --> " + srtTime(s.end) + "\n" + s.text + "\n").join("\n"), "srt");
++};
++
+ /* ---------- actions ---------- */
+ async function fetchInfo() {
+   const url = $("url").value.trim();
+@@ -629,6 +731,7 @@ async function fetchInfo() {
+   msg("Fetching video details…");
+   $("result").style.display = "none";
+   hideProg();
++  resetTranscript();
+   busy(true);
+   try {
+     const d = await api("/api/info", {url});
+diff --git a/requirements.txt b/requirements.txt
+index 08e8b7d..e48c1c0 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -1,4 +1,5 @@
+ flask>=3.0
+ yt-dlp[default]
++deep-translator
+ gunicorn; sys_platform != "win32"
+ pywebview>=5; sys_platform == "win32" or sys_platform == "darwin"

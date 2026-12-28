@@ -365,6 +365,27 @@
       <div id="tx" class="tx" hidden>
         <div class="tx-bar">
           <select id="txLang" aria-label="Transcript language"></select>
+          <select id="txTo" aria-label="Translate transcript to">
+            <option value="">Original language</option>
+            <option value="en">Translate to English</option>
+            <option value="hi">Translate to Hindi</option>
+            <option value="kn">Translate to Kannada</option>
+            <option value="ta">Translate to Tamil</option>
+            <option value="te">Translate to Telugu</option>
+            <option value="ml">Translate to Malayalam</option>
+            <option value="mr">Translate to Marathi</option>
+            <option value="bn">Translate to Bengali</option>
+            <option value="ur">Translate to Urdu</option>
+            <option value="es">Translate to Spanish</option>
+            <option value="fr">Translate to French</option>
+            <option value="de">Translate to German</option>
+            <option value="pt">Translate to Portuguese</option>
+            <option value="ru">Translate to Russian</option>
+            <option value="ar">Translate to Arabic</option>
+            <option value="ja">Translate to Japanese</option>
+            <option value="ko">Translate to Korean</option>
+            <option value="zh-CN">Translate to Chinese (Simplified)</option>
+          </select>
           <label><input id="txTimes" type="checkbox"> Timestamps</label>
           <button id="txCopy" class="link-btn" type="button">Copy</button>
           <button id="txTxt" class="link-btn" type="button">Download TXT</button>
@@ -645,7 +666,7 @@ async function track(id) {
 /* ---------- transcript ---------- */
 let segments = [], txRun = 0;
 
-function resetTranscript() { txRun++; segments = []; $("tx").hidden = true; }
+function resetTranscript() { txRun++; segments = []; $("tx").hidden = true; $("txTo").value = ""; }
 function stamp(s) {
   const t = Math.floor(s), h = Math.floor(t / 3600), m = Math.floor(t % 3600 / 60);
   return (h ? h + ":" + String(m).padStart(2, "0") : m) + ":" + String(t % 60).padStart(2, "0");
@@ -670,11 +691,12 @@ function save(text, ext) {
 }
 async function getTranscript(lang) {
   const run = ++txRun;
-  msg("Fetching transcript…");
+  const to = $("txTo").value;
+  msg(to ? "Translating… long videos take a while." : "Fetching transcript…");
   busy(true);
-  $("txLang").disabled = true;
+  $("txLang").disabled = $("txTo").disabled = true;
   try {
-    const d = await api("/api/transcript", {url: $("url").value.trim(), lang});
+    const d = await api("/api/transcript", {url: $("url").value.trim(), lang, to});
     if (run === txRun) {
       segments = d.segments;
       $("txLang").replaceChildren(...d.languages.map(l => new Option(l.label, l.key, false, l.key === d.lang)));
@@ -685,11 +707,12 @@ async function getTranscript(lang) {
   } catch (e) {
     if (run === txRun) { segments = []; $("txText").textContent = ""; msg(e.message, "err"); }
   }
-  $("txLang").disabled = false;
+  $("txLang").disabled = $("txTo").disabled = false;
   if (!jobId) busy(false);
 }
 $("txBtn").onclick = () => getTranscript();
 $("txLang").onchange = e => getTranscript(e.target.value);
+$("txTo").onchange = () => getTranscript($("txLang").value);
 $("txTimes").onchange = () => { $("txText").textContent = plainText(); };
 $("txCopy").onclick = async () => {
   try { await navigator.clipboard.writeText(plainText()); msg("Transcript copied.", "ok"); }

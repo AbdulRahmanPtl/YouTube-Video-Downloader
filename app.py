@@ -1,5 +1,6 @@
 """VidDrop - minimal YouTube downloader (Flask + yt-dlp + ffmpeg)."""
 import copy
+import functools
 import json
 import os
 import re
@@ -16,6 +17,7 @@ import webbrowser
 from urllib.parse import parse_qs, urlparse
 
 import yt_dlp
+from deep_translator import GoogleTranslator
 from flask import Flask, jsonify, request, send_file
 from yt_dlp.postprocessor import PostProcessor
 
@@ -222,9 +224,39 @@ def parse_json3(data: dict) -> list:
     return out
 
 
+@functools.lru_cache(maxsize=32)  # translating reuses the captions already fetched
 def read_captions(url: str) -> list:
     with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "socket_timeout": 20}) as ydl:
         return parse_json3(json.loads(ydl.urlopen(url).read().decode("utf-8")))
+
+
+TARGETS = {"en", "hi", "kn", "ta", "te", "ml", "mr", "bn", "ur", "es", "fr", "de", "pt", "ru", "ar", "ja", "ko", "zh-CN"}
+CHUNK = 4500  # the translator accepts under 5000 characters per request
+
+
+def _translate_lines(tr, lines: list) -> list:
+    out = (tr.translate("\n".join(lines)) or "").split("\n")
+    if len(out) == len(lines):
+        return out
+    if len(lines) == 1:
+        return [" ".join(out)]
+    mid = len(lines) // 2  # lines got merged: split so timestamps stay aligned
+    return _translate_lines(tr, lines[:mid]) + _translate_lines(tr, lines[mid:])
+
+
+def translate_segments(segments: list, target: str) -> list:
+    tr = GoogleTranslator(source="auto", target=target)
+    out, batch, size = [], [], 0
+    for seg in segments:
+        line = seg["text"][:CHUNK]
+        if batch and size + len(line) + 1 > CHUNK:
+            out += _translate_lines(tr, batch)
+            batch, size = [], 0
+        batch.append(line)
+        size += len(line) + 1
+    if batch:
+        out += _translate_lines(tr, batch)
+    return [{**seg, "text": text.strip()} for seg, text in zip(segments, out)]
 
 
 # ---------- job plumbing ----------
@@ -441,6 +473,15 @@ def transcript():
         return jsonify(error="YouTube didn't return the captions. Try again in a few minutes."), 502
     if not segments:
         return jsonify(error="That caption track is empty. Try another language."), 404
+    target = str(body.get("to") or "")
+    if target:
+        if target not in TARGETS:
+            return jsonify(error="That translation language isn't supported."), 400
+        try:
+            segments = translate_segments(segments, target)
+        except Exception:
+            app.logger.exception("translation failed")
+            return jsonify(error="Translation failed. Try again in a moment."), 502
     return jsonify(
         lang=key,
         languages=[{"key": k, "label": t["label"]} for k, t in tracks.items()],
